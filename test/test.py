@@ -1,187 +1,155 @@
-import torch
-import faiss
-import numpy as np
 import os
-import math
-import gc  # Garbage Collector
+import json
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
 from PIL import Image
+import faiss
+import random
 from geoclip import GeoCLIP
-from tqdm import tqdm
 
-gc.collect()
-torch.cuda.empty_cache()
+OUT_DIR = "./preproc_out"
+SAT_FEATS_NPY = os.path.join(OUT_DIR, 'sat_feats.npy')
+TILE_META_JSON = os.path.join(OUT_DIR, 'tile_meta.json')
+UAV_QUERY_JSON = os.path.join(OUT_DIR, 'uav_queries.json')
+HEAD_WEIGHTS = os.path.join(OUT_DIR, 'projection_head.pt')
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+IMG_SIZE = 224
 
-MODEL_WEIGHTS_PATH = "calisanbest18.pth" 
-DATABASE_KLASORU   = "/home/blitzkrieg/Desktop/aerialvl/images/vpr/map_database"
-QUERY_ROOT         = "/home/blitzkrieg/Desktop/aerialvl/images/vpr/query_images"
-TEST_FOLDERS       = ["query_images_4"]
-KABUL_EDILEN_LEVELLER = ["level_1", "level_2", "level_3"]
+class ProjectionHead(torch.nn.Module):
+    def __init__(self, input_dim, output_dim=256):
+        super().__init__()
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(input_dim, max(input_dim//2, 128)),
+            torch.nn.ReLU(inplace=True),
+            torch.nn.Linear(max(input_dim//2, 128), output_dim)
+        )
+    def forward(self, x): return torch.nn.functional.normalize(self.net(x), dim=-1)
 
-FAISS_DOSYASI    = "calisaneniyi.faiss"
-GPS_DOSYASI      = "calisaneniyi.npy"
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Çalışma Ortamı: {DEVICE}")
-
-def parse_filename(filename, is_map_file=False):
-    try:
-        base_name = os.path.splitext(filename)[0]
-        parts = base_name.split('@')
-        parts = [p for p in parts if p]
-        
-        if is_map_file:
-            if parts[0] == 'map': parts = parts[1:]
-            if len(parts) >= 4:
-                lon = (float(parts[0]) + float(parts[2])) / 2
-                lat = (float(parts[1]) + float(parts[3])) / 2
-                return lat, lon
-        else:
-            if len(parts) >= 2:
-                lon = float(parts[0])
-                lat = float(parts[1])
-                return lat, lon
-    except:
-        return None
-    return None
-
-def haversine(lat1, lon1, lat2, lon2):
-    R = 6371000 
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2-lat1)
-    dl = math.radians(lon2-lon1)
-    a = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+def haversine_m(lat1, lon1, lat2, lon2):
+    import math
+    R = 6371000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi/2.0)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2.0)**2
     c = 2*math.atan2(math.sqrt(a), math.sqrt(1-a))
-    return R*c
+    return R * c
 
-print(f"Fine-Tuned Model Yükleniyor: {MODEL_WEIGHTS_PATH}")
 
-try:
-    model = GeoCLIP()
-    state_dict = torch.load(MODEL_WEIGHTS_PATH, map_location="cpu") 
-    model.load_state_dict(state_dict)
-    model.to(DEVICE) 
-    model.eval()
-    print("Model GPU'ya yüklendi!")
-except RuntimeError as e:
-    if "out of memory" in str(e):
-        print("GPU Dolu! Mecburen CPU moduna geçiliyor...")
-        DEVICE = torch.device("cpu")
-        model = GeoCLIP()
-        model.load_state_dict(torch.load(MODEL_WEIGHTS_PATH, map_location="cpu"))
-        model.to(DEVICE)
-        model.eval()
+def visualize_matches(num_samples=5):
+    print("Veriler ve Model Yükleniyor...")
+
+
+    with open(TILE_META_JSON, 'r') as f:
+        tile_meta = json.load(f)
+    with open(UAV_QUERY_JSON, 'r') as f:
+        qsplit = json.load(f)
+    test_queries = qsplit['test']
+
+    if len(test_queries) == 0:
+        print("Test sorgusu bulunamadı!")
+        return
+
+    sat_feats_raw = np.load(SAT_FEATS_NPY)
+
+    # GeoCLIP
+    geoclip = GeoCLIP().to(DEVICE)
+    geoclip.eval()
+
+    input_dim = sat_feats_raw.shape[1]
+    head = ProjectionHead(input_dim).to(DEVICE)
+
+    if os.path.exists(HEAD_WEIGHTS):
+        head.load_state_dict(torch.load(HEAD_WEIGHTS, map_location=DEVICE))
+        print("Eğitilmiş Projection Head yüklendi.")
     else:
-        raise e
+        print("DİKKAT: Eğitilmiş ağırlık bulunamadı! Rastgele ağırlıklar kullanılıyor.")
 
-if os.path.exists(FAISS_DOSYASI): os.remove(FAISS_DOSYASI)
-if os.path.exists(GPS_DOSYASI): os.remove(GPS_DOSYASI)
+    head.eval()
 
-print(f"Harita Veritabanı Taranıyor...")
-db_dosyalar = []
-for root, dirs, files in os.walk(DATABASE_KLASORU):
-    if not any(lvl in root for lvl in KABUL_EDILEN_LEVELLER): continue
-    for f in files:
-        if f.lower().endswith(('.jpg', '.jpeg', '.png', '.tif', '.tiff')):
-            db_dosyalar.append(os.path.join(root, f))
+    print("Uydu veritabanı Projection Head ile işleniyor...")
+    sat_tensor = torch.from_numpy(sat_feats_raw).to(DEVICE)
+    with torch.no_grad():
+        sat_proj = head(sat_tensor).cpu().numpy()
 
-print(f"Toplam Harita Parçası: {len(db_dosyalar)}")
+    # FAISS Index Oluştur
+    d = sat_proj.shape[1]
+    index = faiss.IndexFlatIP(d)
+    index.add(sat_proj)
+    print("Index hazır.")
 
-vektorler = []
-gps_listesi = []
+    samples = random.sample(test_queries, min(num_samples, len(test_queries)))
 
-with torch.no_grad():
-    for dosya_yolu in tqdm(db_dosyalar, desc="DB Embedding", mininterval=1.0):
-        dosya_adi = os.path.basename(dosya_yolu)
-        coords = parse_filename(dosya_adi, is_map_file=True)
-        if coords is None: continue
-        lat, lon = coords
+    print(f"\n{len(samples)} adet rastgele test sonucu gösteriliyor...\n")
 
+    for i, query in enumerate(samples):
+        q_path = query['path']
         try:
-            img = Image.open(dosya_yolu).convert("RGB")
-            inputs = model.image_encoder.preprocess_image(img).to(DEVICE)
-            if len(inputs.shape) == 3: inputs = inputs.unsqueeze(0)
-
-            emb = model.image_encoder(inputs)
-            vektorler.append(emb.cpu().numpy().flatten())
-            gps_listesi.append([lat, lon])
-            
-            if len(vektorler) % 1000 == 0 and DEVICE.type == 'cuda':
-                torch.cuda.empty_cache()
-                
-        except Exception as e:
-            continue
-
-if len(vektorler) > 0:
-    vec_np = np.array(vektorler).astype('float32')
-    faiss.normalize_L2(vec_np)
-    
-    index = faiss.IndexFlatIP(512)
-    index.add(vec_np)
-    
-    faiss.write_index(index, FAISS_DOSYASI)
-    np.save(GPS_DOSYASI, np.array(gps_listesi))
-    print(f"Yeni Veritabanı Hazır (CPU Index).")
-else:
-    print("Veritabanı oluşturulamadı.")
-    exit()
-
-print(f"\nTEST BAŞLIYOR (Sadece Query 4)...")
-
-gps_db = np.load(GPS_DOSYASI)
-
-tum_query_dosyalari = []
-for folder in TEST_FOLDERS:
-    full_path = os.path.join(QUERY_ROOT, folder)
-    if not os.path.exists(full_path): continue
-    for root, dirs, files in os.walk(full_path):
-        for file in files:
-            if file.lower().endswith(('.jpg', '.jpeg', '.png')):
-                tum_query_dosyalari.append(os.path.join(root, file))
-
-print(f"Test Sorgu Sayısı: {len(tum_query_dosyalari)}")
-
-dogru_50m = 0
-dogru_100m = 0
-toplam_sorgu = 0
-hatalar_metre = []
-
-with torch.no_grad():
-    for dosya_yolu in tqdm(tum_query_dosyalari, desc="Testing", mininterval=1.0):
-        dosya_adi = os.path.basename(dosya_yolu)
-        coords = parse_filename(dosya_adi, is_map_file=False)
-        if coords is None: continue
-        q_lat, q_lon = coords
-
-        try:
-            img = Image.open(dosya_yolu).convert("RGB")
-            inputs = model.image_encoder.preprocess_image(img).to(DEVICE)
-            if len(inputs.shape) == 3: inputs = inputs.unsqueeze(0)
-
-            emb = model.image_encoder(inputs)
-            q_vec = emb.cpu().numpy()
-            faiss.normalize_L2(q_vec)
-
-            # Top-1 Arama
-            D, I = index.search(q_vec, 1)
-            
-            pred_idx = I[0][0]
-            pred_lat, pred_lon = gps_db[pred_idx]
-
-            dist = haversine(q_lat, q_lon, pred_lat, pred_lon)
-            hatalar_metre.append(dist)
-
-            if dist < 100: dogru_50m += 1
-            if dist < 300: dogru_100m += 1
-            toplam_sorgu += 1
+            q_img_pil = Image.open(q_path).convert('RGB')
         except:
             continue
 
-if toplam_sorgu > 0:
-    print(f"FINE-TUNED MODEL SONUÇLARI (QUERY 4)")
-    print(f"Toplam Sorgu        : {toplam_sorgu}")
-    print(f"Recall@1 (< 100m) : %{(dogru_50m/toplam_sorgu)*100:.2f}")
-    print(f"Recall@1 (< 300m): %{(dogru_100m/toplam_sorgu)*100:.2f}")
-    print(f"Ortalama Hata       : {np.mean(hatalar_metre):.2f} m")
-    print(f"Medyan Hata         : {np.median(hatalar_metre):.2f} m")
-else:
-    print("Sorgu görseli bulunamadı.")
+        with torch.no_grad():
+            t = geoclip.image_encoder.preprocess_image(q_img_pil)
+
+            if len(t.shape) == 3:
+                t = t.unsqueeze(0)
+
+            t = t.to(DEVICE)
+            base_emb = geoclip.image_encoder(t)
+            base_emb = torch.nn.functional.normalize(base_emb, dim=-1) 
+            q_vec = head(base_emb).cpu().numpy()
+
+        D, I = index.search(q_vec, 3)
+        top1_idx = I[0, 0]
+
+        pred_center = tile_meta['centers'][top1_idx]
+        gt_latlon = query['latlon']
+
+        dist_error = -1
+        if gt_latlon and pred_center:
+            qlon, qlat = gt_latlon
+            plon, plat = pred_center
+            dist_error = haversine_m(qlat, qlon, plat, plon)
+
+        fig, axes = plt.subplots(1, 4, figsize=(20, 5))
+
+        axes[0].imshow(q_img_pil)
+        axes[0].set_title(f"Sorgu (Drone)\nLat: {qlat:.4f}, Lon: {qlon:.4f}")
+        axes[0].axis('off')
+
+        for rank in range(3):
+            idx = I[0, rank]
+            score = D[0, rank]
+
+            match_path = tile_meta['paths'][idx]
+            match_center = tile_meta['centers'][idx]
+
+            try:
+                m_img = Image.open(match_path).convert('RGB')
+            except:
+                m_img = Image.new('RGB', (224, 224), (128, 128, 128))
+
+            axes[rank+1].imshow(m_img)
+
+            dist_to_gt = -1
+            if gt_latlon and match_center:
+                mlon, mlat = match_center
+                dist_to_gt = haversine_m(qlat, qlon, mlat, mlon)
+
+            color = 'green' if dist_to_gt < 50 else 'red' 
+            title_text = f"Tahmin #{rank+1}\nSkor: {score:.3f}\nHata: {dist_to_gt:.1f}m"
+
+            axes[rank+1].set_title(title_text, color=color, fontweight='bold')
+            axes[rank+1].axis('off')
+
+            for spine in axes[rank+1].spines.values():
+                spine.set_edgecolor(color)
+                spine.set_linewidth(3)
+
+        plt.tight_layout()
+        plt.show()
+
+if __name__ == "__main__":
+    visualize_matches(num_samples=5)
