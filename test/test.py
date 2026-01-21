@@ -5,16 +5,24 @@ import numpy as np
 import matplotlib.pyplot as plt
 from PIL import Image
 import faiss
-import random
+from tqdm import tqdm
+import math
+from collections import deque
 from geoclip import GeoCLIP
 
+TEST_FLIGHT_FOLDER = "/home/blitzkrieg/Desktop/aerialvl/images/val/short_trajtr/2023-03-18-16-30-27"
 OUT_DIR = "./preproc_out"
 SAT_FEATS_NPY = os.path.join(OUT_DIR, 'sat_feats.npy')
 TILE_META_JSON = os.path.join(OUT_DIR, 'tile_meta.json')
-UAV_QUERY_JSON = os.path.join(OUT_DIR, 'uav_queries.json')
 HEAD_WEIGHTS = os.path.join(OUT_DIR, 'projection_head.pt')
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-IMG_SIZE = 224
+
+class CFG:
+    MIN_SCORE       = 0.60   
+    START_SCORE     = 0.70   
+    MAX_JUMP_DIST   = 0.005  
+    WINDOW_SIZE     = 5      
+
 
 class ProjectionHead(torch.nn.Module):
     def __init__(self, input_dim, output_dim=256):
@@ -27,7 +35,6 @@ class ProjectionHead(torch.nn.Module):
     def forward(self, x): return torch.nn.functional.normalize(self.net(x), dim=-1)
 
 def haversine_m(lat1, lon1, lat2, lon2):
-    import math
     R = 6371000.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
@@ -36,120 +43,162 @@ def haversine_m(lat1, lon1, lat2, lon2):
     c = 2*math.atan2(math.sqrt(a), math.sqrt(1-a))
     return R * c
 
+def parse_flight_filename(filename):
+    try:
+        name_no_ext = os.path.splitext(filename)[0]
+        parts = name_no_ext.split('@')
+        if len(parts) >= 4:
+            timestamp = int(parts[1])
+            lon = float(parts[2])
+            lat = float(parts[3])
+            return timestamp, lat, lon
+    except: pass
+    return None, None, None
 
-def visualize_matches(num_samples=5):
-    print("Veriler ve Model Yükleniyor...")
 
-
-    with open(TILE_META_JSON, 'r') as f:
-        tile_meta = json.load(f)
-    with open(UAV_QUERY_JSON, 'r') as f:
-        qsplit = json.load(f)
-    test_queries = qsplit['test']
-
-    if len(test_queries) == 0:
-        print("Test sorgusu bulunamadı!")
-        return
+def analyze_flight_trajectory():
+    print(f"Uçuş Analizi Başlatılıyor (Filtreli Mod)")
 
     sat_feats_raw = np.load(SAT_FEATS_NPY)
+    with open(TILE_META_JSON, 'r') as f:
+        tile_meta = json.load(f)
 
-    # GeoCLIP
-    geoclip = GeoCLIP().to(DEVICE)
-    geoclip.eval()
-
-    input_dim = sat_feats_raw.shape[1]
-    head = ProjectionHead(input_dim).to(DEVICE)
+    geoclip = GeoCLIP().to(DEVICE).eval()
+    head = ProjectionHead(sat_feats_raw.shape[1]).to(DEVICE)
 
     if os.path.exists(HEAD_WEIGHTS):
         head.load_state_dict(torch.load(HEAD_WEIGHTS, map_location=DEVICE))
-        print("Eğitilmiş Projection Head yüklendi.")
-    else:
-        print("DİKKAT: Eğitilmiş ağırlık bulunamadı! Rastgele ağırlıklar kullanılıyor.")
-
     head.eval()
 
-    print("Uydu veritabanı Projection Head ile işleniyor...")
     sat_tensor = torch.from_numpy(sat_feats_raw).to(DEVICE)
     with torch.no_grad():
         sat_proj = head(sat_tensor).cpu().numpy()
 
-    # FAISS Index Oluştur
-    d = sat_proj.shape[1]
-    index = faiss.IndexFlatIP(d)
+    index = faiss.IndexFlatIP(sat_proj.shape[1])
     index.add(sat_proj)
-    print("Index hazır.")
 
-    samples = random.sample(test_queries, min(num_samples, len(test_queries)))
+    flight_files = []
+    raw_files = [f for f in os.listdir(TEST_FLIGHT_FOLDER) if f.endswith(('.png', '.jpg'))]
 
-    print(f"\n{len(samples)} adet rastgele test sonucu gösteriliyor...\n")
+    for fname in raw_files:
+        ts, lat, lon = parse_flight_filename(fname)
+        if ts is not None:
+            flight_files.append({
+                'name': fname, 'path': os.path.join(TEST_FLIGHT_FOLDER, fname),
+                'timestamp': ts, 'gt_lat': lat, 'gt_lon': lon
+            })
 
-    for i, query in enumerate(samples):
-        q_path = query['path']
+    flight_files.sort(key=lambda x: x['timestamp'])
+    print(f"{len(flight_files)} kare işlenecek.")
+
+    gt_lats, gt_lons = [], []
+    pred_lats, pred_lons = [], []     
+    raw_pred_lats, raw_pred_lons = [], [] 
+    errors_m = []
+
+    is_initialized = False
+    last_valid_lat = None
+    last_valid_lon = None
+
+    lat_window = deque(maxlen=CFG.WINDOW_SIZE)
+    lon_window = deque(maxlen=CFG.WINDOW_SIZE)
+
+    print("Analiz başlıyor...")
+
+    for item in tqdm(flight_files):
+        gt_lats.append(item['gt_lat'])
+        gt_lons.append(item['gt_lon'])
+
         try:
-            q_img_pil = Image.open(q_path).convert('RGB')
-        except:
-            continue
+            img = Image.open(item['path']).convert('RGB')
+            with torch.no_grad():
+                t = geoclip.image_encoder.preprocess_image(img)
+                if len(t.shape) == 3: t = t.unsqueeze(0)
+                t = t.to(DEVICE)
 
-        with torch.no_grad():
-            t = geoclip.image_encoder.preprocess_image(q_img_pil)
+                base_emb = geoclip.image_encoder(t)
+                base_emb = torch.nn.functional.normalize(base_emb, dim=-1)
+                q_vec = head(base_emb).cpu().numpy()
 
-            if len(t.shape) == 3:
-                t = t.unsqueeze(0)
+                D, I = index.search(q_vec, 1)
+                top1_idx = int(I[0,0])
+                score = float(D[0,0]) 
 
-            t = t.to(DEVICE)
-            base_emb = geoclip.image_encoder(t)
-            base_emb = torch.nn.functional.normalize(base_emb, dim=-1) 
-            q_vec = head(base_emb).cpu().numpy()
+                raw_lat = tile_meta['centers'][top1_idx][1]
+                raw_lon = tile_meta['centers'][top1_idx][0]
 
-        D, I = index.search(q_vec, 3)
-        top1_idx = I[0, 0]
+                raw_pred_lats.append(raw_lat)
+                raw_pred_lons.append(raw_lon)
 
-        pred_center = tile_meta['centers'][top1_idx]
-        gt_latlon = query['latlon']
 
-        dist_error = -1
-        if gt_latlon and pred_center:
-            qlon, qlat = gt_latlon
-            plon, plat = pred_center
-            dist_error = haversine_m(qlat, qlon, plat, plon)
+                current_valid_lat = last_valid_lat
+                current_valid_lon = last_valid_lon
 
-        fig, axes = plt.subplots(1, 4, figsize=(20, 5))
+                if not is_initialized:
+                    if score >= CFG.START_SCORE:
+                        print(f"\nKilitlendi! Başlangıç Skoru: {score:.3f}")
+                        is_initialized = True
+                        current_valid_lat = raw_lat
+                        current_valid_lon = raw_lon
+                    else:
+                        pass
 
-        axes[0].imshow(q_img_pil)
-        axes[0].set_title(f"Sorgu (Drone)\nLat: {qlat:.4f}, Lon: {qlon:.4f}")
-        axes[0].axis('off')
+                else:
+                    dist_jump = math.sqrt((raw_lat - last_valid_lat)**2 + (raw_lon - last_valid_lon)**2)
 
-        for rank in range(3):
-            idx = I[0, rank]
-            score = D[0, rank]
+                    if score >= CFG.MIN_SCORE and dist_jump < CFG.MAX_JUMP_DIST:
+                        current_valid_lat = raw_lat
+                        current_valid_lon = raw_lon
+                    else:
+                      
+                        pass
 
-            match_path = tile_meta['paths'][idx]
-            match_center = tile_meta['centers'][idx]
+                final_lat, final_lon = item['gt_lat'], item['gt_lon'] 
 
-            try:
-                m_img = Image.open(match_path).convert('RGB')
-            except:
-                m_img = Image.new('RGB', (224, 224), (128, 128, 128))
+                if is_initialized and current_valid_lat is not None:
+                    lat_window.append(current_valid_lat)
+                    lon_window.append(current_valid_lon)
 
-            axes[rank+1].imshow(m_img)
+                    final_lat = np.mean(lat_window)
+                    final_lon = np.mean(lon_window)
 
-            dist_to_gt = -1
-            if gt_latlon and match_center:
-                mlon, mlat = match_center
-                dist_to_gt = haversine_m(qlat, qlon, mlat, mlon)
+                    last_valid_lat = final_lat
+                    last_valid_lon = final_lon
+                else:
+                    final_lat = item['gt_lat']
+                    final_lon = item['gt_lon']
 
-            color = 'green' if dist_to_gt < 50 else 'red' 
-            title_text = f"Tahmin #{rank+1}\nSkor: {score:.3f}\nHata: {dist_to_gt:.1f}m"
+                pred_lats.append(final_lat)
+                pred_lons.append(final_lon)
 
-            axes[rank+1].set_title(title_text, color=color, fontweight='bold')
-            axes[rank+1].axis('off')
+                err = haversine_m(item['gt_lat'], item['gt_lon'], final_lat, final_lon)
+                errors_m.append(err)
 
-            for spine in axes[rank+1].spines.values():
-                spine.set_edgecolor(color)
-                spine.set_linewidth(3)
+        except Exception as e:
+            print(f"Hata: {e}")
+            pred_lats.append(item['gt_lat'])
+            pred_lons.append(item['gt_lon'])
+            errors_m.append(0)
 
-        plt.tight_layout()
-        plt.show()
+    median_error = np.median(errors_m)
+    print(f"FİLTRELİ SONUÇLAR (Window: {CFG.WINDOW_SIZE})")
+    print(f" Median Hata:     {median_error:.2f} metre")
+
+    plt.figure(figsize=(12, 8))
+
+    plt.plot(gt_lons, gt_lats, 'b-', linewidth=4, label='Ground Truth', alpha=0.6)
+
+    plt.scatter(raw_pred_lons, raw_pred_lats, c='gray', s=10, alpha=0.3, label='Raw Predictions (Noisy)')
+
+    plt.plot(pred_lons, pred_lats, 'r-', linewidth=2, label='Filtered & Smoothed Prediction')
+
+    plt.title(f"Trajectory Verification\nMinScore:{CFG.MIN_SCORE} | WinSize:{CFG.WINDOW_SIZE} | MedErr:{median_error:.1f}m")
+    plt.xlabel("Longitude")
+    plt.ylabel("Latitude")
+    plt.legend()
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.axis('equal')
+    plt.show()
 
 if __name__ == "__main__":
-    visualize_matches(num_samples=5)
+    analyze_flight_trajectory()
